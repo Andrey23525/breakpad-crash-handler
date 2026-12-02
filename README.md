@@ -211,7 +211,7 @@ cmake/setup_qt.cmake  — Qt wiring (Qt6_ROOT, qt_standard_project_setup)
 cmake/Breakpad.cmake  — builds Breakpad from the submodule
 tests/demo_client.cpp — demo client that crashes to exercise the handler
 examples/
-  client/main.cpp         — example client (out-of-process ExceptionHandler)
+  client/main.cpp         — example client (crash demo and on-demand dump modes)
   handler/run_handler.ps1 — example handler launcher
 scripts/
   find-vsdevshell.ps1 — locates Launch-VsDevShell.ps1
@@ -262,11 +262,13 @@ git clone https://chromium.googlesource.com/linux-syscall-support 3rdparty/break
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux -j
 ./build-linux/example_client ./build-linux/crash_handler /tmp/crash-dumps
+./build-linux/example_client ./build-linux/crash_handler --dump /tmp/crash-dumps
 ```
 
 The example creates the report channel, forks and execs the GUI handler with
 `--server-fd`, grants that specific process ptrace permission, then raises
-SIGSEGV. A successful run writes a `.dmp` and opens the crash report window.
+SIGSEGV. The `--dump` form skips the crash: it calls `Client::writeDump()` and
+checks the written `MDMP` minidump. A successful run writes a `.dmp` and opens the crash report window.
 A graphical Qt session is required. `crash_demo_client` uses the same Linux example.
 For integration, use `crash_handler::Client` from `crash_handler/client.h`.
 The library owns the report socket and ptrace setup.
@@ -286,6 +288,7 @@ Link your application to `crash_handler::client` and include
 int runApplication(const std::filesystem::path& handlerExecutable,
                    const std::filesystem::path& dumpDirectory)
 {
+    crash_handler::prepare();
     crash_handler::Client crashHandler(handlerExecutable, dumpDirectory);
     return runYourApplication();
 }
@@ -293,15 +296,35 @@ int runApplication(const std::filesystem::path& handlerExecutable,
 
 Pass the deployed handler executable path (including its platform-specific
 filename) from application configuration. Paths use native filesystem encoding.
-Construct one client early in main, before starting application threads, and
-keep it alive until normal shutdown. Construction throws `std::runtime_error`
-on launch/setup failure. The object is noncopyable and nonmovable; destruction
-uninstalls Breakpad and stops its child process. A crashed application leaves
-the handler running to display its report. The public API has no Qt dependency.
+Call `crash_handler::prepare()` before creating the first application object; it
+suppresses process-wide error dialogs (a no-op on Linux), and the `Client`
+constructor calls it too. Construct one client early in main, before starting
+application threads, and keep it alive until normal shutdown. Construction does
+not throw on dump-directory, launch or registration problems: when the dump
+directory can be created, an in-process `ExceptionHandler` fallback is installed
+first and the out-of-process handler is stacked on top when the helper
+registers. If the dump directory cannot be created, there is no handler at all.
+The object is noncopyable and nonmovable; destruction uninstalls Breakpad and
+stops its child process. A crashed application leaves the handler running to
+display its report. The public API has no Qt dependency.
+
+`writeDump()` writes one minidump on demand through the in-process fallback and
+returns Breakpad's real result. It never waits for the helper, because Linux
+`CrashGenerationClient`'s ACK read cannot report whether the server wrote
+anything. `handlingOutOfProcess()` reports whether the helper started and
+registered. `degradedReason()` is empty while running out of process and
+otherwise names the cause: `dump directory cannot be created`,
+`crash handler executable cannot be started`, `crash handler did not register`,
+`crash report channel cannot be created`, or
+`crash handler permission cannot be granted`.
 
 CMake selects the Windows or Linux implementation. Windows waits for the named
 pipe; Linux verifies exec success, while server initialization occurs
 asynchronously. A successful constructor on Linux does not certify GUI startup.
+
+`example_client <handler> <dump directory>` crashes the process to exercise the
+out-of-process handler. `example_client <handler> --dump <dump directory>` calls
+`Client::writeDump()` without crashing and verifies exactly one `MDMP` minidump.
 
 ### Linux verification with Docker Compose
 

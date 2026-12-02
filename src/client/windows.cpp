@@ -1,7 +1,7 @@
 #include "crash_handler/client.h"
-#include <stdexcept>
-#include <cstdio>
+#include <mutex>
 #include <string>
+#include <system_error>
 #include "client/windows/handler/exception_handler.h"
 
 // Quote one Windows command-line argument, including trailing backslashes.
@@ -9,61 +9,131 @@ static std::wstring quote(const std::wstring& value)
 {
     std::wstring result = L"\"";
     size_t slashes = 0;
+
     for (wchar_t c : value) {
         if (c == L'\\') { ++slashes; continue; }
         result.append(c == L'"' ? slashes * 2 + 1 : slashes, L'\\');
         slashes = 0;
         result += c;
     }
+
     result.append(slashes * 2, L'\\');
+
     return result + L"\"";
 }
 
 namespace crash_handler {
+// Suppresses Windows crash dialogs for this process.
+void prepare()
+{
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+}
+
 struct Client::Impl {
     HANDLE process = nullptr;
+    std::unique_ptr<google_breakpad::ExceptionHandler> fallback;
     std::unique_ptr<google_breakpad::ExceptionHandler> handler;
-    ~Impl() {
+    std::mutex dumpMutex;
+    std::string reason;
+
+    // Stops the handlers and the helper in reverse creation order.
+    ~Impl()
+    {
         handler.reset();
+        fallback.reset();
+
         if (process) {
-            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
-                TerminateProcess(process, 0);
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) TerminateProcess(process, 0);
             WaitForSingleObject(process, 5000);
             CloseHandle(process);
         }
     }
 };
+
 Client::Client(const std::filesystem::path& executable,
                const std::filesystem::path& dumpDirectory)
     : impl_(std::make_unique<Impl>())
 {
-    std::filesystem::create_directories(dumpDirectory);
+    prepare();
+
+    try {
+        std::filesystem::create_directories(dumpDirectory);
+    } catch (const std::system_error&) {
+        impl_->reason = "dump directory cannot be created";
+        return;
+    }
+
+    const std::wstring dumpPath = dumpDirectory.wstring();
+    impl_->fallback = std::make_unique<google_breakpad::ExceptionHandler>(
+        dumpPath, nullptr, nullptr, nullptr,
+        google_breakpad::ExceptionHandler::HANDLER_ALL, MiniDumpNormal, static_cast<HANDLE>(nullptr), nullptr);
+
     const std::wstring pipe = L"\\\\.\\pipe\\crash_client_" +
         std::to_wstring(GetCurrentProcessId());
     std::wstring command = quote(executable.wstring()) + L" --pipe " + quote(pipe)
-        + L" --dumps " + quote(dumpDirectory.wstring());
+        + L" --dumps " + quote(dumpPath);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
+    PROCESS_INFORMATION pi{};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
-        throw std::runtime_error("Cannot launch crash handler: " + std::to_string(GetLastError()));
-    impl_->process = process.hProcess;
-    CloseHandle(process.hThread);
+                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &pi)) {
+        impl_->reason = "crash handler executable cannot be started";
+        return;
+    }
+
+    impl_->process = pi.hProcess;
+    CloseHandle(pi.hThread);
+
     const ULONGLONG deadline = GetTickCount64() + 10000;
     bool ready = false;
     while (GetTickCount64() < deadline) {
-        if (WaitForSingleObject(process.hProcess, 0) != WAIT_TIMEOUT) break;
+        if (WaitForSingleObject(impl_->process, 0) != WAIT_TIMEOUT) break;
         if (WaitNamedPipeW(pipe.c_str(), 100)) { ready = true; break; }
         Sleep(10);
     }
-    if (!ready) throw std::runtime_error("Crash handler did not become ready");
+
+    if (!ready) {
+        impl_->reason = "crash handler executable cannot be started";
+        TerminateProcess(impl_->process, 0);
+        WaitForSingleObject(impl_->process, 5000);
+        CloseHandle(impl_->process);
+        impl_->process = nullptr;
+        return;
+    }
+
     impl_->handler = std::make_unique<google_breakpad::ExceptionHandler>(
-        L".", nullptr, nullptr, nullptr,
+        dumpPath, nullptr, nullptr, nullptr,
         google_breakpad::ExceptionHandler::HANDLER_ALL,
         MiniDumpNormal, pipe.c_str(), nullptr);
-    if (!impl_->handler->IsOutOfProcess())
-        throw std::runtime_error("Cannot register with crash handler");
+    if (!impl_->handler->IsOutOfProcess()) {
+        impl_->reason = "crash handler did not register";
+        TerminateProcess(impl_->process, 0);
+        WaitForSingleObject(impl_->process, 5000);
+        CloseHandle(impl_->process);
+        impl_->process = nullptr;
+        impl_->handler.reset();
+    }
 }
+
 Client::~Client() = default;
+
+// Writes one minidump through the in-process fallback.
+bool Client::writeDump()
+{
+    std::lock_guard<std::mutex> lock(impl_->dumpMutex);
+
+    return impl_->fallback && impl_->fallback->WriteMinidump();
+}
+
+// Reports whether the out-of-process handler registered.
+bool Client::handlingOutOfProcess() const
+{
+    return impl_->handler != nullptr && impl_->handler->IsOutOfProcess();
+}
+
+// Reports the recorded degradation reason.
+std::string Client::degradedReason() const
+{
+    return impl_->reason;
+}
 }

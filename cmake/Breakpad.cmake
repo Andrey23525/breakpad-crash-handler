@@ -1,8 +1,11 @@
 # Breakpad.cmake
 #
-# Builds the Google Breakpad *client* library used by this crash handler from
-# the git submodule at 3rdparty/breakpad. Breakpad ships no CMake build of its
-# own (it uses autotools/gyp), so we compile the exact Windows source subset we
+# Provides the Google Breakpad *client* library used by this crash handler.
+# A prebuilt library is preferred: FindBreakpad.cmake checks BREAKPAD_ROOT and
+# LIBRARIES_DIR/breakpad, then the system libraries on Linux. Only when nothing
+# is installed does this file build Breakpad from the git submodule at
+# 3rdparty/breakpad. Breakpad ships no CMake build of its own (it uses
+# autotools/gyp), so the bundled fallback compiles the exact source subset we
 # need directly.
 #
 # The crash handler itself is the *server* side of Breakpad's out-of-process
@@ -14,6 +17,13 @@
 # done with a lightweight reader in src/minidumpreader.cpp.
 
 function(breakpad_add_client target)
+    find_package(Breakpad QUIET)
+    if(TARGET Breakpad::Client)
+        add_library(${target} ALIAS Breakpad::Client)
+        return()
+    endif()
+
+    message(STATUS "Breakpad: no prebuilt library found, building 3rdparty/breakpad")
     set(BP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/breakpad/src")
 
     if(NOT EXISTS "${BP_ROOT}/client/windows/crash_generation/crash_generation_server.cc")

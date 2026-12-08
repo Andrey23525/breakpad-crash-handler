@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
 
+if(POLICY CMP0144)
+    cmake_policy(SET CMP0144 NEW)
+endif()
+
 project(breakpad_crash_handler
     VERSION 1.0.0
     DESCRIPTION "Out-of-process Breakpad crash handler with a Qt GUI"
@@ -34,11 +38,14 @@ configure_file(
     @ONLY
 )
 
+# Local find modules (FindBreakpad.cmake).
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
 # Qt discovery and setup (AUTOMOC/AUTOUIC/AUTORCC + Qt policies).
 include(cmake/setup_qt.cmake)
 include(cmake/DeployQt.cmake)
 
-# Build the Breakpad client (crash-generation server) from the submodule.
+# Prefer a prebuilt Breakpad; build the bundled submodule only as a fallback.
 include(cmake/Breakpad.cmake)
 breakpad_add_client(breakpad_client)
 

@@ -341,7 +341,8 @@ void MainWindow::showNoDump(quint32 pid, int exitCode)
 void MainWindow::showReport()
 {
     setFixedSize(sizeHint().expandedTo(QSize(560, 0)));
-    if (!isVisible()) {
+    const bool firstShow = !isVisible();
+    if (firstShow) {
         static_cast<CloseButton*>(m_closeButton)->setProgress(0);
         m_closeButton->setEnabled(false);
         m_closeLock.start(closeLockDurationMs);
@@ -352,6 +353,9 @@ void MainWindow::showReport()
     }
     raise();
     activateWindow();
+    if (firstShow) {
+        emit reportShown();
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

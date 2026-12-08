@@ -30,6 +30,12 @@ public:
     // A client process exited abnormally (a clean exit is handled upstream).
     void onClientExited(quint32 pid, int exitCode);
 
+signals:
+    // Emitted the first time the report window becomes visible. main.cpp stops
+    // listening on the pipe at this point so a later crash can start a fresh
+    // singleton handler while this report stays open.
+    void reportShown();
+
 private:
     void closeEvent(QCloseEvent* event) override;
     void buildUi();

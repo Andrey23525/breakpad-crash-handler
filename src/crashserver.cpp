@@ -16,10 +16,11 @@ CrashServer::~CrashServer()
     stop();
 }
 
-std::expected<void, QString> CrashServer::start(const QString& pipeName, const QString& dumpDir)
+std::expected<void, CrashServer::StartError> CrashServer::start(const QString& pipeName,
+                                                                const QString& dumpDir)
 {
     if (pipeName.isEmpty() || dumpDir.isEmpty()) {
-        return std::unexpected(QStringLiteral("empty pipe name or dump directory"));
+        return std::unexpected(StartError::InvalidArguments);
     }
 
     const std::wstring pipe = pipeName.toStdWString();
@@ -36,11 +37,34 @@ std::expected<void, QString> CrashServer::start(const QString& pipeName, const Q
         &dumps);
 
     if (!m_server->Start()) {
+        const DWORD error = GetLastError();
         m_server.reset();
-        return std::unexpected(QStringLiteral("CrashGenerationServer::Start() failed"));
+        // FILE_FLAG_FIRST_PIPE_INSTANCE makes an already served pipe fail with
+        // ERROR_ACCESS_DENIED; a handler that already showed its window has
+        // stopped listening, so this only happens for an idle singleton.
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_PIPE_BUSY ||
+            error == ERROR_ALREADY_EXISTS) {
+            return std::unexpected(StartError::AlreadyListening);
+        }
+        return std::unexpected(StartError::ServerStartFailed);
     }
 
     return {};
+}
+
+QString CrashServer::errorText(StartError error)
+{
+    switch (error) {
+    case StartError::AlreadyListening:
+        return QStringLiteral("A crash handler is already listening on this pipe.");
+    case StartError::InvalidArguments:
+        return QStringLiteral("Empty pipe name or dump directory.");
+    case StartError::DumpDirectoryUnavailable:
+        return QStringLiteral("Cannot create the dump directory.");
+    case StartError::ServerStartFailed:
+        return QStringLiteral("CrashGenerationServer::Start() failed.");
+    }
+    return QStringLiteral("Unknown crash server error.");
 }
 
 void CrashServer::stop()

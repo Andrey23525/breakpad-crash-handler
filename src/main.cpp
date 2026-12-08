@@ -5,8 +5,14 @@
 #include <QFont>
 #include <QLocale>
 #include <QMessageBox>
+#include <QPointer>
 #include <QStyleFactory>
+#include <QThread>
+#include <QTimer>
 #include <QTranslator>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 #include "crashserver.h"
 #include "handlerconfiguration.h"
@@ -47,6 +53,21 @@ static QString valueOrDefault(const QString& value, std::string_view fallback)
 {
     return value.isEmpty() ? StringUtils::fromUtf8(fallback) : value;
 }
+
+#ifdef Q_OS_WIN
+// Named event used to tell an idle handler that a newer one wants the pipe.
+// A handler that has already shown a report stops watching this event.
+static QString newerHandlerEventName(const QString& pipeName)
+{
+    quint64 hash = 14695981039346656037ULL;
+    for (const char byte : pipeName.toUtf8()) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 1099511628211ULL;
+    }
+    return QStringLiteral("Local\\BreakpadCrashHandlerNewer_%1")
+        .arg(hash, 16, 16, QLatin1Char('0'));
+}
+#endif
 
 int main(int argc, char* argv[])
 {
@@ -147,15 +168,28 @@ int main(int argc, char* argv[])
     auto* server = new CrashServer(&app);
     auto* monitor = new NetworkMonitor(&app);
 
+#ifdef Q_OS_WIN
+    QTimer newerHandlerTimer;
+#endif
+
     // The window is created lazily — only when the client crashes or exits
     // abnormally — so the handler stays invisible while the app is healthy.
-    MainWindow* window = nullptr;
+    QPointer<MainWindow> window;
     auto ensureWindow = [&]() -> MainWindow* {
         if (!window) {
             window = new MainWindow(configuration, monitor);
             window->setAttribute(Qt::WA_DeleteOnClose);
+            // Free the pipe as soon as the report is visible. A handler that
+            // arrives later starts a fresh singleton and leaves this window.
+            QObject::connect(window, &MainWindow::reportShown,
+                             server, &CrashServer::stop);
+#ifdef Q_OS_WIN
+            // A shown report must survive later handler instances.
+            QObject::connect(window, &MainWindow::reportShown,
+                             &newerHandlerTimer, &QTimer::stop);
+#endif
         }
-        return window;
+        return window.data();
     };
 
     QObject::connect(server, &CrashServer::dumpRequested, &app,
@@ -170,15 +204,89 @@ int main(int argc, char* argv[])
                              QApplication::quit();
                              return;
                          }
+                         if (constants::ignoreTerminationCrashes) {
+                             // A real crash is reported by dumpRequested. A
+                             // non-zero exit without a dump is an external
+                             // termination (debugger stop, Task Manager, kill).
+                             QApplication::quit();
+                             return;
+                         }
                          ensureWindow()->onClientExited(pid, code);
                      });
 
-    const auto started = server->start(pipeName, dumpDir);
+#ifdef Q_OS_WIN
+    // Every handler watches this event, so a later instance can ask an idle
+    // one to close. A handler with a visible report stops watching it.
+    HANDLE newerHandlerEvent = CreateEventW(
+        nullptr, TRUE, FALSE,
+        reinterpret_cast<LPCWSTR>(newerHandlerEventName(pipeName).utf16()));
+#endif
+
+    std::expected<void, CrashServer::StartError> started =
+        server->start(pipeName, dumpDir);
+
+#ifdef Q_OS_WIN
+    // If the pipe is owned by an idle handler, ask it to close before showing
+    // a window. A shown handler has already freed the pipe and is not watching.
+    if (!started && started.error() == CrashServer::StartError::AlreadyListening &&
+        newerHandlerEvent) {
+        SetEvent(newerHandlerEvent);
+    }
+    // The previous idle handler needs a moment to observe the event and exit.
+    // Also covers a report window that is still closing the pipe.
+    for (int attempt = 0; !started &&
+                          started.error() == CrashServer::StartError::AlreadyListening &&
+                          attempt != 50;
+         ++attempt) {
+        QThread::msleep(100);
+        started = server->start(pipeName, dumpDir);
+    }
+#else
+    // A Linux handler owns an inherited socket, so there is no shared pipe to
+    // race for.
+#endif
+
     if (!started) {
+#ifdef Q_OS_WIN
+        if (newerHandlerEvent) {
+            ResetEvent(newerHandlerEvent);
+            CloseHandle(newerHandlerEvent);
+            newerHandlerEvent = nullptr;
+        }
+#endif
+        if (started.error() == CrashServer::StartError::AlreadyListening) {
+            // The other idle handler did not react; do not show a second window.
+            return 0;
+        }
         QMessageBox::critical(nullptr, QStringLiteral("Breakpad Crash Handler"),
-                              started.error());
+                              CrashServer::errorText(started.error()));
         return 1;
     }
 
-    return app.exec();
+#ifdef Q_OS_WIN
+    if (newerHandlerEvent) {
+        ResetEvent(newerHandlerEvent);
+        QObject::connect(&newerHandlerTimer, &QTimer::timeout, &app, [&] {
+            // Once a report is visible this handler is no longer a candidate
+            // for replacement.
+            if (window && window->isVisible()) {
+                newerHandlerTimer.stop();
+                return;
+            }
+            if (WaitForSingleObject(newerHandlerEvent, 0) == WAIT_OBJECT_0) {
+                newerHandlerTimer.stop();
+                QApplication::quit();
+            }
+        });
+        newerHandlerTimer.start(100);
+    }
+#endif
+
+    const int result = app.exec();
+
+#ifdef Q_OS_WIN
+    if (newerHandlerEvent)
+        CloseHandle(newerHandlerEvent);
+#endif
+    return result;
 }

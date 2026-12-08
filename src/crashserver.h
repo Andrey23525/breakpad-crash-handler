@@ -21,6 +21,13 @@ class CrashServer final : public QObject {
     Q_OBJECT
 
 public:
+    enum class StartError {
+        AlreadyListening,      // Another idle handler owns the pipe.
+        InvalidArguments,      // Missing pipe or dump directory.
+        DumpDirectoryUnavailable,
+        ServerStartFailed,
+    };
+
     explicit CrashServer(QObject* parent = nullptr);
     ~CrashServer() override;
 
@@ -28,9 +35,15 @@ public:
     CrashServer& operator=(const CrashServer&) = delete;
 
     // Starts listening on |pipeName| and writes dumps into |dumpDir|.
-    // Returns std::unexpected(QString) with a readable error on failure.
-    std::expected<void, QString> start(const QString& pipeName, const QString& dumpDir);
+    // AlreadyListening means a singleton handler is already waiting on the
+    // pipe; the caller should exit quietly without showing a window.
+    std::expected<void, StartError> start(const QString& pipeName, const QString& dumpDir);
 
+    // Text suitable for a message box.
+    static QString errorText(StartError error);
+
+    // Stops listening and frees the pipe. Called once the report window is
+    // shown so another handler can serve the next crash.
     void stop();
 
 signals:

@@ -28,4 +28,8 @@ inline constexpr std::string_view uploadFieldProduct = "@CRASH_UPLOAD_FIELD_PROD
 inline constexpr std::string_view uploadFieldReport  = "@CRASH_UPLOAD_FIELD_REPORT@";
 inline constexpr std::string_view uploadFieldDump    = "@CRASH_UPLOAD_FIELD_DUMP@";
 
+// When true, the client and handler ignore crashes that come from debugger
+// stops, termination signals and external process kills.
+inline constexpr bool ignoreTerminationCrashes = @CRASH_IGNORE_TERMINATION_CRASHES_VALUE@;
+
 } // namespace constants

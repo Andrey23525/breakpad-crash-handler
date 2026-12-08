@@ -1,4 +1,5 @@
 #include "crash_handler/client.h"
+#include "project_config.h"
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -42,6 +43,109 @@ static void appendOption(std::wstring& command, const wchar_t* name, const std::
     if (!widened.empty())
         command += L" " + std::wstring(name) + L" " + quote(widened);
 }
+
+// The public configuration may name the pipe with or without the Win32 prefix.
+static std::wstring namedPipe(const std::string& configured)
+{
+    std::wstring name = widen(configured);
+    if (name.empty())
+        name = widen(std::string(constants::pipeName));
+    const std::wstring prefix = L"\\\\.\\pipe\\";
+    if (name.rfind(prefix, 0) != 0)
+        name = prefix + name;
+    return name;
+}
+
+namespace {
+#ifndef DBG_TERMINATE_THREAD
+#define DBG_TERMINATE_THREAD 0x40010003L
+#endif
+#ifndef DBG_TERMINATE_PROCESS
+#define DBG_TERMINATE_PROCESS 0x40010004L
+#endif
+#ifndef DBG_CONTROL_C
+#define DBG_CONTROL_C 0x40010005L
+#endif
+#ifndef DBG_PRINTEXCEPTION_C
+#define DBG_PRINTEXCEPTION_C 0x40010006L
+#endif
+#ifndef DBG_RIPEXCEPTION
+#define DBG_RIPEXCEPTION 0x40010007L
+#endif
+#ifndef DBG_CONTROL_BREAK
+#define DBG_CONTROL_BREAK 0x40010008L
+#endif
+#ifndef DBG_COMMAND_EXCEPTION
+#define DBG_COMMAND_EXCEPTION 0x40010009L
+#endif
+#ifndef DBG_PRINTEXCEPTION_WIDE_C
+#define DBG_PRINTEXCEPTION_WIDE_C 0x4001000AL
+#endif
+#ifndef STATUS_CONTROL_C_EXIT
+#define STATUS_CONTROL_C_EXIT 0xC000013AL
+#endif
+#ifndef EXCEPTION_GUARD_PAGE
+#define EXCEPTION_GUARD_PAGE 0x80000001L
+#endif
+#ifndef EXCEPTION_INVALID_HANDLE
+#define EXCEPTION_INVALID_HANDLE 0xC0000008L
+#endif
+
+// Exceptions raised by debuggers, console control events and process
+// termination rather than by a defect in the protected application.
+bool isDebuggerTermination(DWORD code)
+{
+    switch (code) {
+    case EXCEPTION_BREAKPOINT:
+    case EXCEPTION_SINGLE_STEP:
+    case EXCEPTION_GUARD_PAGE:
+    case EXCEPTION_INVALID_HANDLE:
+    case DBG_TERMINATE_THREAD:
+    case DBG_TERMINATE_PROCESS:
+    case DBG_CONTROL_C:
+    case DBG_CONTROL_BREAK:
+    case DBG_PRINTEXCEPTION_C:
+    case DBG_PRINTEXCEPTION_WIDE_C:
+    case DBG_RIPEXCEPTION:
+    case DBG_COMMAND_EXCEPTION:
+    case STATUS_CONTROL_C_EXIT:
+    case 0x406D1388L: // MS_VC_EXCEPTION: thread name, used by debuggers/tools.
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool crashFilter(void* /*context*/, EXCEPTION_POINTERS* exinfo,
+                 MDRawAssertionInfo* /*assertion*/)
+{
+    if (!constants::ignoreTerminationCrashes)
+        return true;
+    // A debugger is responsible for its process; let it consume its own stops.
+    if (IsDebuggerPresent())
+        return false;
+    if (!exinfo || !exinfo->ExceptionRecord)
+        return true;
+    return !isDebuggerTermination(exinfo->ExceptionRecord->ExceptionCode);
+}
+
+std::unique_ptr<google_breakpad::ExceptionHandler> createOutOfProcessHandler(
+    const std::wstring& dumpPath, const std::wstring& pipe)
+{
+    // The listening handler may still be finishing a connection; retry the
+    // registration briefly instead of silently degrading to in-process dumps.
+    for (int attempt = 0; attempt != 20; ++attempt) {
+        auto handler = std::make_unique<google_breakpad::ExceptionHandler>(
+            dumpPath, &crashFilter, nullptr, nullptr,
+            google_breakpad::ExceptionHandler::HANDLER_ALL,
+            MiniDumpNormal, pipe.c_str(), nullptr);
+        if (handler->IsOutOfProcess())
+            return handler;
+        Sleep(50);
+    }
+    return nullptr;
+}
+} // namespace
 
 namespace crash_handler {
 // Suppresses Windows crash dialogs for this process.
@@ -87,11 +191,10 @@ Client::Client(const std::filesystem::path& executable,
 
     const std::wstring dumpPath = dumpDirectory.wstring();
     impl_->fallback = std::make_unique<google_breakpad::ExceptionHandler>(
-        dumpPath, nullptr, nullptr, nullptr,
+        dumpPath, &crashFilter, nullptr, nullptr,
         google_breakpad::ExceptionHandler::HANDLER_ALL, MiniDumpNormal, static_cast<HANDLE>(nullptr), nullptr);
 
-    const std::wstring pipe = L"\\\\.\\pipe\\crash_client_" +
-        std::to_wstring(GetCurrentProcessId());
+    const std::wstring pipe = namedPipe(configuration.pipeName);
     std::wstring command = quote(executable.wstring()) + L" --pipe " + quote(pipe)
         + L" --dumps " + quote(dumpPath);
     appendOption(command, L"--app-name", configuration.productName);
@@ -114,8 +217,18 @@ Client::Client(const std::filesystem::path& executable,
 
     const ULONGLONG deadline = GetTickCount64() + 10000;
     bool ready = false;
+    bool childExited = false;
+    DWORD childExitCode = 0;
     while (GetTickCount64() < deadline) {
-        if (WaitForSingleObject(impl_->process, 0) != WAIT_TIMEOUT) break;
+        if (!childExited && WaitForSingleObject(impl_->process, 0) != WAIT_TIMEOUT) {
+            childExited = true;
+            GetExitCodeProcess(impl_->process, &childExitCode);
+            // A non-zero exit is a launch failure (for example a missing Qt
+            // platform plugin). A zero exit means this process was the
+            // duplicate idle handler; the singleton it found keeps the pipe.
+            if (childExitCode != 0)
+                break;
+        }
         if (WaitNamedPipeW(pipe.c_str(), 100)) { ready = true; break; }
         Sleep(10);
     }
@@ -129,17 +242,13 @@ Client::Client(const std::filesystem::path& executable,
         return;
     }
 
-    impl_->handler = std::make_unique<google_breakpad::ExceptionHandler>(
-        dumpPath, nullptr, nullptr, nullptr,
-        google_breakpad::ExceptionHandler::HANDLER_ALL,
-        MiniDumpNormal, pipe.c_str(), nullptr);
-    if (!impl_->handler->IsOutOfProcess()) {
+    impl_->handler = createOutOfProcessHandler(dumpPath, pipe);
+    if (!impl_->handler) {
         impl_->reason = "crash handler did not register";
         TerminateProcess(impl_->process, 0);
         WaitForSingleObject(impl_->process, 5000);
         CloseHandle(impl_->process);
         impl_->process = nullptr;
-        impl_->handler.reset();
     }
 }
 

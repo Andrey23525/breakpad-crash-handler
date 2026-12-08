@@ -33,27 +33,33 @@ The result is `build/crash_handler.exe` — a standalone process that writes the
 dump itself via `MiniDumpWriteDump`. Keep it unprotected and independent of the
 application it watches.
 
-To run it outside the build machine, deploy the Qt DLLs next to the exe:
+The build automatically runs `windeployqt` next to `crash_handler.exe`
+(`--no-translations --compiler-runtime`). The build directory then contains the
+Qt DLLs, `platforms/qwindows.dll` and the matching MSVC runtime DLLs, so it can
+be copied to a machine without Qt installed. Translations are embedded in the
+exe as a resource, hence `--no-translations`.
+
+For a staged portable directory, use the install rule instead:
 
 ```powershell
-& "$env:Qt6_ROOT\bin\windeployqt.exe" --release --no-translations build\crash_handler.exe
+cmake --install build --prefix stage
 ```
 
-where `$env:Qt6_ROOT` points to your Qt installation (the same root
-`cmake/setup_qt.cmake` uses). Translations are already embedded in the exe as a
-resource, hence `--no-translations`.
+On Windows the install step runs the Qt deployment script, so `stage` is also
+self-contained. The `qt_runtime_deployed` CTest checks that the build contains
+`Qt6Core/Gui/Widgets/Network` and the Windows platform plugin.
 
 ## Run
 
 ```powershell
-crash_handler.exe --pipe=\\.\pipe\myapp_crash_123 --dumps=C:\dumps --app-name=MyApp
+crash_handler.exe --pipe=\\.\pipe\myapp_crash --dumps=C:\dumps --app-name=MyApp
 ```
 
 Arguments:
 
 | Argument    | Purpose                                  |
 |-------------|------------------------------------------|
-| `--pipe`    | Named pipe of the client                 |
+| `--pipe`    | Named pipe of the client (singleton)     |
 | `--dumps`   | Directory to write minidumps into        |
 | `--parent`  | PID of the protected client (info only)  |
 | `--app-name`| Display name of the application          |
@@ -77,6 +83,25 @@ The handler runs in parallel with the main application and **neither shows nor
 creates its window** until something happens to the main application: the
 window is created lazily (in `main.cpp`) only when a dump arrives or the client
 exits abnormally.
+
+## Singleton handler and pipe lifetime
+
+On Windows the client uses one shared named pipe (`CRASH_PIPE_NAME` by default,
+or `crash_handler::Configuration::pipeName`) instead of a pipe per process.
+There is therefore one idle handler per pipe:
+
+- When a new handler starts and the pipe is owned by an idle handler, the new
+  one signals it through a named event; the idle handler closes itself. The new
+  handler then binds the pipe. A handler that already displays a crash report
+  stops watching that event, so visible report windows are never closed.
+- When a report window becomes visible, the handler stops listening and frees
+  the pipe. The report window stays open; the next crashed client starts a new
+  handler, which binds the freed pipe.
+- A report window does not block later crashes: a protected client started
+  while it is open launches a new handler, which binds the freed pipe.
+
+Linux passes an inherited `SOCK_SEQPACKET` socket to each client's handler, so
+the Windows pipe-singleton rules do not apply there.
 
 ## Examples
 
@@ -107,6 +132,8 @@ crash_handler::Configuration configuration;
 configuration.productName = "MyApp";
 configuration.supportEmail = "support@mycompany.com";
 configuration.uploadUrl = "https://crash.mycompany.com/api/upload";
+// Optional: share one handler between several applications.
+configuration.pipeName = "myapp_crash";
 
 // Keep alive for the whole application lifetime.
 crash_handler::Client crashHandler(handlerPath, dumpDirectory, configuration);
@@ -209,6 +236,8 @@ src/
   pch.h               — precompiled header
 cmake/setup_qt.cmake  — Qt wiring (Qt6_ROOT, qt_standard_project_setup)
 cmake/Breakpad.cmake  — builds Breakpad from the submodule
+cmake/DeployQt.cmake  — windeployqt runtime/plugin deployment
+cmake/verify_qt_deploy.cmake — CTest check for deployed Qt files
 tests/demo_client.cpp — demo client that crashes to exercise the handler
 examples/
   client/main.cpp         — example client (crash demo and on-demand dump modes)
@@ -246,6 +275,25 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
 | `CRASH_PRODUCT_NAME`      | `YourApp`                              | Default application name |
 | `CRASH_PIPE_NAME`         | `crash_handler`                        | Pipe name (without the `\\.\pipe\` prefix) |
 | `CRASH_UPLOAD_FIELD_*`    | `product` / `report` / `dump`          | Multipart form field names |
+| `CRASH_IGNORE_TERMINATION_CRASHES` | `OFF`                        | Ignore debugger/termination kills (see below) |
+
+### Ignoring debugger and termination crashes
+
+`-DCRASH_IGNORE_TERMINATION_CRASHES=ON` (default `OFF`) makes both the client
+library and the handler ignore crashes that are not application defects:
+
+- Windows: the filter suppresses breakpoints, single-step/debug events,
+  `DBG_TERMINATE_*`, `DBG_CONTROL_*`, console control exits, invalid handles,
+  and every exception while a debugger (`IsDebuggerPresent`) is attached.
+  A non-zero client exit without a dump is treated as an external termination
+  (MSVC debugger stop, Task Manager, `TerminateProcess`) and does not open a
+  report window.
+- Linux: when a debugger is attached at client construction (`TracerPid` in
+  `/proc/self/status`), and for `SIGABRT`/`std::terminate` and `SIGTRAP`, no
+  minidump is written. `SIGTERM`/`SIGINT`/`SIGQUIT`/`SIGHUP` already terminate
+  without a Breakpad report. `SIGKILL` cannot be intercepted by any process.
+
+Real crashes without a debugger still produce a dump with the option enabled.
 
 
 ## Linux
@@ -349,9 +397,11 @@ Builds and dumps stay in the disposable container.
 
 `BUILD_TESTING=ON` (the CTest default) enables `client_lifecycle`. The test sets
 `QT_QPA_PLATFORM=offscreen` on Windows and Linux, including in the child handler.
-On Windows, building `client_lifecycle_test` copies Qt runtime DLLs and the matching
-`Qt6::QOffscreenIntegrationPlugin` into the test executable directory (`platforms/`).
-This applies only to tests; normal application startup keeps Qt's default platform.
+On Windows, building `crash_handler` runs `windeployqt` and building
+`client_lifecycle_test` additionally copies the matching
+`Qt6::QOffscreenIntegrationPlugin` into `platforms/`. The `qt_runtime_deployed`
+test verifies the Qt DLLs and `platforms/qwindows.dll`; these steps apply only to
+tests, while normal application startup keeps Qt's default platform.
 
 ```sh
 cmake -S . -B build-test -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release

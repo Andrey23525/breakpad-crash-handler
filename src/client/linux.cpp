@@ -1,6 +1,8 @@
 #include "crash_handler/client.h"
+#include "project_config.h"
 #include <cerrno>
 #include <csignal>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -21,6 +23,61 @@ static void appendOption(std::vector<std::string>& arguments, const char* name,
     arguments.emplace_back(name);
     arguments.emplace_back(value);
 }
+
+namespace {
+// Breakpad invokes the crash callback in a compromised context, so the
+// debugger state is sampled while constructing the client instead.
+bool debuggerAttached()
+{
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("TracerPid:", 0) != 0)
+            continue;
+        try {
+            return std::stoi(line.substr(10)) != 0;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool g_debuggerAttached = false;
+
+// SIGABRT is how std::terminate and abort() report, and SIGTRAP is the
+// debugger stop. SIGTERM/SIGINT/SIGQUIT/SIGHUP are external termination
+// requests; Breakpad does not install handlers for them, but list them here
+// for completeness in case its signal set grows.
+bool isTerminationSignal(int signal)
+{
+    switch (signal) {
+    case SIGABRT:
+    case SIGTRAP:
+    case SIGTERM:
+    case SIGINT:
+    case SIGQUIT:
+    case SIGHUP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Returning true suppresses Breakpad's dump for this crash entirely.
+bool ignoreCrash(const void* crashContext, size_t, void*)
+{
+    if (!constants::ignoreTerminationCrashes)
+        return false;
+    if (g_debuggerAttached)
+        return true;
+    if (!crashContext)
+        return false;
+    const auto* context =
+        static_cast<const google_breakpad::ExceptionHandler::CrashContext*>(crashContext);
+    return isTerminationSignal(context->siginfo.si_signo);
+}
+} // namespace
 
 namespace crash_handler {
 // Nothing to suppress on Linux.
@@ -62,6 +119,7 @@ Client::Client(const std::filesystem::path& executable,
     : impl_(std::make_unique<Impl>())
 {
     prepare();
+    g_debuggerAttached = debuggerAttached();
 
     try {
         std::filesystem::create_directories(dumpDirectory);
@@ -73,6 +131,7 @@ Client::Client(const std::filesystem::path& executable,
     impl_->fallback = std::make_unique<google_breakpad::ExceptionHandler>(
         google_breakpad::MinidumpDescriptor(dumpDirectory.string()),
         nullptr, nullptr, nullptr, true, -1);
+    impl_->fallback->set_crash_handler(&ignoreCrash);
 
     int server = -1, client = -1;
     if (!google_breakpad::CrashGenerationServer::CreateReportChannel(&server, &client)) {
@@ -166,6 +225,7 @@ Client::Client(const std::filesystem::path& executable,
     impl_->handler = std::make_unique<google_breakpad::ExceptionHandler>(
         google_breakpad::MinidumpDescriptor(dumpDirectory.string()),
         nullptr, nullptr, nullptr, true, client);
+    impl_->handler->set_crash_handler(&ignoreCrash);
     if (!impl_->handler->IsOutOfProcess()) {
         impl_->reason = "crash handler did not register";
         impl_->killHelper();

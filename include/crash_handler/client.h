@@ -15,6 +15,10 @@ struct Configuration final {
     std::string uploadFieldProduct;
     std::string uploadFieldReport;
     std::string uploadFieldDump;
+    // Windows named-pipe name shared by all clients of one handler instance.
+    // Leave empty to use CRASH_PIPE_NAME; the "\\.\pipe\" prefix is optional.
+    // Ignored on Linux, which uses an inherited report socket.
+    std::string pipeName;
 };
 
 // Suppresses platform error dialogs for this process. Idempotent; a no-op

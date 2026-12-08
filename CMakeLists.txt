@@ -19,6 +19,14 @@ set(CRASH_PIPE_NAME            "crash_handler"                       CACHE STRIN
 set(CRASH_UPLOAD_FIELD_PRODUCT "product"                             CACHE STRING "Multipart field name for the product")
 set(CRASH_UPLOAD_FIELD_REPORT  "report"                              CACHE STRING "Multipart field name for the report")
 set(CRASH_UPLOAD_FIELD_DUMP    "dump"                                CACHE STRING "Multipart field name for the dump")
+option(CRASH_IGNORE_TERMINATION_CRASHES
+    "Ignore crashes caused by debugger stops, termination signals and process kills"
+    OFF)
+if(CRASH_IGNORE_TERMINATION_CRASHES)
+    set(CRASH_IGNORE_TERMINATION_CRASHES_VALUE 1)
+else()
+    set(CRASH_IGNORE_TERMINATION_CRASHES_VALUE 0)
+endif()
 
 configure_file(
     src/project_config.h.in
@@ -28,6 +36,7 @@ configure_file(
 
 # Qt discovery and setup (AUTOMOC/AUTOUIC/AUTORCC + Qt policies).
 include(cmake/setup_qt.cmake)
+include(cmake/DeployQt.cmake)
 
 # Build the Breakpad client (crash-generation server) from the submodule.
 include(cmake/Breakpad.cmake)
@@ -64,6 +73,9 @@ else()
     message(FATAL_ERROR "Crash handler client supports Windows and Linux")
 endif()
 target_include_directories(crash_handler_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The generated project_config.h supplies the default pipe name and the
+# ignore-termination option to the client library too.
+target_include_directories(crash_handler_client PRIVATE ${CMAKE_BINARY_DIR})
 target_compile_features(crash_handler_client PUBLIC cxx_std_23)
 target_link_libraries(crash_handler_client PRIVATE breakpad_client)
 
@@ -120,6 +132,16 @@ qt_add_translations(crash_handler
     SOURCE_TARGETS crash_handler
 )
 
+# Copy the Qt DLLs, platform plugin and compiler runtime next to the executable
+# in the build tree, so the build directory itself is portable.
+crash_handler_deploy_qt(crash_handler)
+
+install(TARGETS crash_handler
+    BUNDLE DESTINATION .
+    RUNTIME DESTINATION .
+)
+crash_handler_install_qt_deployment(crash_handler)
+
 if(MSVC)
     # /utf-8 is required: sources and string literals are UTF-8.
     target_compile_options(crash_handler PRIVATE /W4 /utf-8)
@@ -151,4 +173,11 @@ if(BUILD_TESTING)
         $<TARGET_FILE:crash_handler> "${CMAKE_CURRENT_BINARY_DIR}/lifecycle dumps")
     set_tests_properties(client_lifecycle PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
+    if(WIN32)
+        add_test(NAME qt_runtime_deployed
+            COMMAND ${CMAKE_COMMAND}
+                "-DEXE_DIR=$<TARGET_FILE_DIR:crash_handler>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/verify_qt_deploy.cmake")
+    endif()
 endif()

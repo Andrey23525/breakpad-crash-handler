@@ -6,7 +6,8 @@ protected client over a named pipe through Breakpad's
 breakdown and three actions: save the snapshot, send it by email, and send it
 to the developer.
 
-Breakpad is wired in as a git submodule under `3rdparty/breakpad`.
+Breakpad is found as a prebuilt library when possible; the git submodule under
+`3rdparty/breakpad` is only a build fallback.
 
 ## Build
 
@@ -14,7 +15,8 @@ Requirements: CMake ≥ 3.21, Qt 6 (Widgets + Network + LinguistTools), MSVC
 (or a compatible compiler). C++23.
 
 ```powershell
-# 1. Fetch the submodule (Breakpad)
+# 1. Fetch the bundled Breakpad source only when no prebuilt library is found
+#    (see "Breakpad discovery"). If it is installed, skip this step.
 git submodule update --init --recursive
 
 # 2. Locate and load the MSVC environment (puts cl.exe on PATH)
@@ -32,6 +34,32 @@ cmake --build build
 The result is `build/crash_handler.exe` — a standalone process that writes the
 dump itself via `MiniDumpWriteDump`. Keep it unprotected and independent of the
 application it watches.
+
+## Breakpad discovery
+
+`cmake/FindBreakpad.cmake` looks for a prebuilt Breakpad client library in this
+order:
+
+1. `BREAKPAD_ROOT` (CMake variable or environment variable).
+2. `${LIBRARIES_DIR}/breakpad`, where `LIBRARIES_DIR` is a CMake or environment
+   variable. Layout: `include/` (headers directly or under `include/breakpad`),
+   `lib/` (`libbreakpad_client.a` or `breakpad_client.lib`), and `bin/` with
+   `breakpad_client.dll` on Windows.
+3. System libraries on Linux only: `pkg-config breakpad-client` plus the normal
+   CMake include/library search. System search is deliberately never used on
+   Windows.
+
+If nothing is found, `cmake/Breakpad.cmake` builds the bundled
+`3rdparty/breakpad` source as before. A prebuilt library is also rejected when
+the current compiler cannot link it (for example a distribution LTO archive
+built by another GCC version); the bundled source is used instead. To test the
+fallback explicitly, pass `-DCMAKE_DISABLE_FIND_PACKAGE_Breakpad=ON`.
+
+```sh
+# Debian/Ubuntu package providing /usr/include/breakpad and libbreakpad_client
+sudo apt install libbreakpad-dev
+# Arch: sudo pacman -S breakpad
+```
 
 The build automatically runs `windeployqt` next to `crash_handler.exe`
 (`--no-translations --compiler-runtime`). The build directory then contains the
@@ -235,7 +263,8 @@ src/
   stringutils.h       — small string helpers
   pch.h               — precompiled header
 cmake/setup_qt.cmake  — Qt wiring (Qt6_ROOT, qt_standard_project_setup)
-cmake/Breakpad.cmake  — builds Breakpad from the submodule
+cmake/Breakpad.cmake  — prebuilt-first Breakpad wiring; bundled source fallback
+cmake/FindBreakpad.cmake — BREAKPAD_ROOT / LIBRARIES_DIR / Linux system search
 cmake/DeployQt.cmake  — windeployqt runtime/plugin deployment
 cmake/verify_qt_deploy.cmake — CTest check for deployed Qt files
 tests/demo_client.cpp — demo client that crashes to exercise the handler
@@ -301,8 +330,9 @@ Real crashes without a debugger still produce a dump with the option enabled.
 Linux uses Breakpad's inherited `SOCK_SEQPACKET` report channel instead of a
 Windows named pipe. Build with a C++23 compiler supporting `std::expected`
 (e.g. GCC 13+), CMake 3.21+, pthreads and the Qt components listed in
-`cmake/setup_qt.cmake`. Initialize the Breakpad submodule and its Linux syscall
-support dependency before building.
+`cmake/setup_qt.cmake`. A system Breakpad (`libbreakpad-dev` or equivalent) is
+used when found; otherwise initialize the submodule and its Linux syscall
+support dependency as a fallback.
 
 ```sh
 git submodule update --init --recursive

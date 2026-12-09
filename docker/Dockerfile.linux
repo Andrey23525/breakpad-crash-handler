@@ -4,14 +4,24 @@ WORKDIR /workspace
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-    g++ cmake ninja-build qt6-base-dev qt6-tools-dev qt6-tools-dev-tools \
-    git ca-certificates python3
-RUN git clone https://chromium.googlesource.com/linux-syscall-support /opt/lss \
-    && git -C /opt/lss checkout 29164a80da4d41134950d76d55199ea33fbb9613
+    g++ make cmake ninja-build qt6-base-dev qt6-tools-dev qt6-tools-dev-tools \
+    git ca-certificates python3 pkg-config zlib1g-dev
+
+# Build a prebuilt Breakpad client library for the project. The project no
+# longer vendors Breakpad, so the test image supplies its own copy under
+# /opt/breakpad and points BREAKPAD_ROOT at it.
+ARG BREAKPAD_REF=main
+RUN git clone --depth 1 --branch "${BREAKPAD_REF}" https://github.com/google/breakpad.git /opt/breakpad-src \
+    && git clone --depth 1 https://chromium.googlesource.com/linux-syscall-support /opt/breakpad-src/src/third_party/lss \
+    && cd /opt/breakpad-src \
+    && ./configure --prefix=/opt/breakpad --disable-dependency-tracking \
+    && make -j"$(nproc)" \
+    && make install \
+    && rm -rf /opt/breakpad-src
+ENV BREAKPAD_ROOT=/opt/breakpad
+
 RUN useradd --create-home --uid 1001 tester
 COPY --chown=1001:1001 . /workspace
-RUN mkdir -p /workspace/3rdparty/breakpad/src/third_party/lss && cp /opt/lss/linux_syscall_support.h /workspace/3rdparty/breakpad/src/third_party/lss/
 USER tester
 ENV QT_QPA_PLATFORM=offscreen
 CMD ["python3", "tests/linux_container.py"]
-

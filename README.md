@@ -6,8 +6,9 @@ protected client over a named pipe through Breakpad's
 breakdown and three actions: save the snapshot, send it by email, and send it
 to the developer.
 
-Breakpad is found as a prebuilt library when possible; the git submodule under
-`3rdparty/breakpad` is only a build fallback.
+Breakpad must be provided as a prebuilt client library (`BREAKPAD_ROOT`, a
+`LIBRARIES_DIR/breakpad` directory, or the system package); its source is not
+vendored in this repository.
 
 ## Build
 
@@ -15,13 +16,13 @@ Requirements: CMake ≥ 3.21, Qt 6 (Widgets + Network + LinguistTools), MSVC
 (or a compatible compiler). C++23.
 
 ```powershell
-# 1. Fetch the bundled Breakpad source only when no prebuilt library is found
-#    (see "Breakpad discovery"). If it is installed, skip this step.
-git submodule update --init --recursive
-
-# 2. Locate and load the MSVC environment (puts cl.exe on PATH)
+# 1. Locate and load the MSVC environment (puts cl.exe on PATH)
 $vsDevShell = & ".\scripts\find-vsdevshell.ps1"
 & $vsDevShell -Arch amd64 -SkipAutomaticLocation
+
+# 2. Provide a prebuilt Breakpad library (see "Breakpad discovery").
+#    For example:
+$env:BREAKPAD_ROOT = "C:\libs\breakpad"
 
 # 3. Configure (Qt path is taken from Qt6_ROOT in cmake/setup_qt.cmake;
 #    override it with the Qt6_ROOT environment variable)
@@ -49,14 +50,14 @@ order:
    CMake include/library search. System search is deliberately never used on
    Windows.
 
-If nothing is found, `cmake/Breakpad.cmake` builds the bundled
-`3rdparty/breakpad` source as before. A prebuilt library is also rejected when
-the current compiler cannot link it (for example a distribution LTO archive
-built by another GCC version); the bundled source is used instead. To test the
-fallback explicitly, pass `-DCMAKE_DISABLE_FIND_PACKAGE_Breakpad=ON`.
+If nothing is found, configuration fails with a fatal error that lists the
+expected `BREAKPAD_ROOT` / `LIBRARIES_DIR` layout; Breakpad is never built from
+this repository. A prebuilt library is also rejected when the current compiler
+cannot link it (for example a distribution LTO archive built by another GCC
+version).
 
 ```sh
-# Debian/Ubuntu package providing /usr/include/breakpad and libbreakpad_client
+# Debian package providing /usr/include/breakpad and libbreakpad_client
 sudo apt install libbreakpad-dev
 # Arch: sudo pacman -S breakpad
 ```
@@ -175,7 +176,6 @@ crash_handler::Client crashHandler(handlerPath, dumpDirectory, configuration);
 
 ```powershell
 git submodule add https://github.com/Andrey23525/breakpad-crash-handler.git 3rdparty/crash-handler
-git submodule update --init --recursive   # also fetches 3rdparty/breakpad
 ```
 
 Then in your `CMakeLists.txt`:
@@ -208,16 +208,14 @@ set(CRASH_PIPE_NAME "myapp_crash" CACHE STRING "" FORCE)
 FetchContent_Declare(breakpad_crash_handler
     GIT_REPOSITORY https://github.com/Andrey23525/breakpad-crash-handler.git
     GIT_TAG main
-    GIT_SUBMODULES_RECURSE ON       # CMake ≥ 3.24: fetches 3rdparty/breakpad
 )
 FetchContent_MakeAvailable(breakpad_crash_handler)
 ```
 
-`GIT_SUBMODULES_RECURSE` needs CMake ≥ 3.24. With an older CMake, clone the
-repository manually, run `git submodule update --init --recursive` inside it,
-and point FetchContent at the local checkout with `SOURCE_DIR` instead of
-`GIT_REPOSITORY`. The `crash_handler` / `crash_handler::client` targets are then
-available exactly as in the submodule case.
+The parent build must provide the prebuilt Breakpad client library through
+`BREAKPAD_ROOT`, `LIBRARIES_DIR/breakpad`, or the system package, exactly as
+described in "Breakpad discovery". The `crash_handler` / `crash_handler::client`
+targets are then available in both the submodule and FetchContent cases.
 
 Notes:
 
@@ -267,7 +265,7 @@ src/
   stringutils.h       — small string helpers
   pch.h               — precompiled header
 cmake/setup_qt.cmake  — Qt wiring (Qt6_ROOT, qt_standard_project_setup)
-cmake/Breakpad.cmake  — prebuilt-first Breakpad wiring; bundled source fallback
+cmake/Breakpad.cmake  — required prebuilt Breakpad wiring
 cmake/FindBreakpad.cmake — BREAKPAD_ROOT / LIBRARIES_DIR / Linux system search
 cmake/DeployQt.cmake  — windeployqt runtime/plugin deployment
 cmake/verify_qt_deploy.cmake — CTest check for deployed Qt files
@@ -334,13 +332,11 @@ Real crashes without a debugger still produce a dump with the option enabled.
 Linux uses Breakpad's inherited `SOCK_SEQPACKET` report channel instead of a
 Windows named pipe. Build with a C++23 compiler supporting `std::expected`
 (e.g. GCC 13+), CMake 3.21+, pthreads and the Qt components listed in
-`cmake/setup_qt.cmake`. A system Breakpad (`libbreakpad-dev` or equivalent) is
-used when found; otherwise initialize the submodule and its Linux syscall
-support dependency as a fallback.
+`cmake/setup_qt.cmake`. A prebuilt Breakpad client library is required: a
+system package (`libbreakpad-dev` or equivalent) or `BREAKPAD_ROOT` /
+`LIBRARIES_DIR`. Breakpad is not built from this repository.
 
 ```sh
-git submodule update --init --recursive
-git clone https://chromium.googlesource.com/linux-syscall-support 3rdparty/breakpad/src/third_party/lss
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux -j
 ./build-linux/example_client ./build-linux/crash_handler /tmp/crash-dumps
@@ -410,18 +406,19 @@ out-of-process handler. `example_client <handler> --dump <dump directory>` calls
 
 ### Linux verification with Docker Compose
 
-Initialize the Breakpad submodule, then run:
+Build the test image, then run:
 
 ```sh
 docker compose build linux-test
 docker compose run --rm linux-test
 ```
 
-The Ubuntu 26.04 test image supplies GCC, Qt, and a pinned Linux syscall support
-revision. It builds all targets, runs the public API lifecycle test, and crashes
-the shared example. The test validates the minidump signature, SIGSEGV exception
-stream, and nonempty thread list. Qt runs offscreen; this checks dump generation
-rather than the appearance of the desktop UI.
+The Ubuntu 26.04 test image supplies GCC, Qt, and a prebuilt Breakpad client
+library that the image builds from upstream sources. It builds all targets, runs
+the public API lifecycle test, and crashes the shared example. The test validates
+the minidump signature, SIGSEGV exception stream, and nonempty thread list. Qt
+runs offscreen; this checks dump generation rather than the appearance of the
+desktop UI.
 
 The test service grants SYS_PTRACE for Breakpad inside the container. It runs as
 a non-root user and does not mount host directories or the Docker socket.

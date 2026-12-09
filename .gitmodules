@@ -1,3 +1,0 @@
-[submodule "3rdparty/breakpad"]
-	path = 3rdparty/breakpad
-	url = https://github.com/google/breakpad.git

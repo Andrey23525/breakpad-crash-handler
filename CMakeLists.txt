@@ -45,7 +45,7 @@ list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(cmake/setup_qt.cmake)
 include(cmake/DeployQt.cmake)
 
-# Prefer a prebuilt Breakpad; build the bundled submodule only as a fallback.
+# Locate the required prebuilt Breakpad client library.
 include(cmake/Breakpad.cmake)
 breakpad_add_client(breakpad_client)
 

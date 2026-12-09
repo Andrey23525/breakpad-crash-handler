@@ -12,8 +12,8 @@
 #
 # Defines the imported target Breakpad::Client and the variables
 # BREAKPAD_INCLUDE_DIR, BREAKPAD_CLIENT_LIBRARY and, on Windows,
-# BREAKPAD_RUNTIME_LIBRARY. When nothing is found, Breakpad.cmake falls back to
-# the bundled 3rdparty/breakpad source tree.
+# BREAKPAD_RUNTIME_LIBRARY. When nothing is found, Breakpad.cmake fails with an
+# error explaining how to provide a prebuilt library.
 
 if(TARGET Breakpad::Client)
     set(Breakpad_FOUND TRUE)

@@ -182,6 +182,11 @@ void MainWindow::buildUi()
     m_devButton   = new QPushButton(central);
     m_closeButton = new CloseButton(central);
 
+    // Hide actions that have no target configured. An empty string means the
+    // corresponding recipient/endpoint was not provided at build or run time.
+    m_emailButton->setVisible(!m_configuration.supportEmail.isEmpty());
+    m_devButton->setVisible(!m_configuration.uploadUrl.isEmpty());
+
     buttonRow->addWidget(m_saveButton);
     buttonRow->addWidget(m_emailButton);
     buttonRow->addWidget(m_devButton);

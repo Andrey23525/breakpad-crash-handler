@@ -107,6 +107,10 @@ Arguments:
   The button is grey (`disabled`) when there is no network; state is tracked
   via `QNetworkInformation`.
 
+If `CRASH_SUPPORT_EMAIL` (or `--support-email`) is empty, the **Send by email**
+button is hidden. If `CRASH_UPLOAD_URL` (or `--upload-url`) is empty, the
+**Send to developer** button is hidden. "Empty" means an empty string.
+
 The handler runs in parallel with the main application and **neither shows nor
 creates its window** until something happens to the main application: the
 window is created lazily (in `main.cpp`) only when a dump arrives or the client
